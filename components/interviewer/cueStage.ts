@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { createArcadeInk } from './arcadeInk';
+import { createBlink } from './blink';
 
 export type CuePose = 'listen' | 'speak' | 'invite' | 'focus' | 'fold' | 'explain' | 'lean' | 'consider' | 'yawn' | 'stretch' | 'offer' | 'attend' | 'pinpoint' | 'applaud';
 
@@ -40,8 +41,13 @@ export function mountCue(canvas: HTMLCanvasElement, onReady: () => void, onFailu
     let active: THREE.AnimationAction | undefined;
     let target: CuePose = 'listen';
     const actions = new Map<CuePose, THREE.AnimationAction>();
+    // Blinks are not in the pose clips. They come at random and are laid over whatever the clip does with the eyelids.
+    const blink = createBlink();
+    const eyelids: { influences: number[]; index: number }[] = [];
     function play(pose: CuePose, replay = false) {
         target = pose;
+        blink.setMood(['speak','explain','pinpoint'].includes(pose) ? 'speaking'
+            : pose === 'consider' || pose === 'fold' ? 'thinking' : 'rest', performance.now() / 1000);
         const next = actions.get(pose);
         if (!next || (next === active && !replay)) return;
         next.reset().setEffectiveWeight(1).play();
@@ -80,9 +86,16 @@ export function mountCue(canvas: HTMLCanvasElement, onReady: () => void, onFailu
     observer.observe(canvas);
     const fail = () => { if (!disposed) onFailure(); };
     canvas.addEventListener('webglcontextlost', fail);
-    new GLTFLoader().load(CLASSIC ? '/interviewer/cue-classic.glb?v=7' : '/interviewer/cue.glb?v=10', gltf => {
+    new GLTFLoader().load(CLASSIC ? '/interviewer/cue-classic.glb?v=7' : '/interviewer/cue.glb?v=11', gltf => {
         if (disposed) { release(gltf.scene); return; }
         scene.add(gltf.scene);
+        gltf.scene.traverse(node => {
+            const mesh = node as THREE.Mesh;
+            for (const name of ['blink_L', 'blink_R']) {
+                const index = mesh.morphTargetDictionary?.[name];
+                if (index !== undefined && mesh.morphTargetInfluences) eyelids.push({ influences: mesh.morphTargetInfluences, index });
+            }
+        });
         const timeline = gltf.animations[0];
         if (!timeline) { fail(); return; }
         mixer = new THREE.AnimationMixer(gltf.scene);
@@ -122,6 +135,8 @@ export function mountCue(canvas: HTMLCanvasElement, onReady: () => void, onFailu
             if (document.hidden || now - lastFrame < 1000 / 30) return;
             mixer!.update(Math.min((now - lastFrame) / 1000, .08));
             lastFrame = now;
+            const closed = blink.update(now / 1000);
+            if (closed > 0) for (const lid of eyelids) lid.influences[lid.index] = Math.max(lid.influences[lid.index], closed);
             if (ink) ink.render(scene, camera); else renderer.render(scene, camera);
             if (!ready) { ready = true; onReady(); }
         });

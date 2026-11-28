@@ -72,9 +72,51 @@ bpy.ops.object.mode_set(mode='OBJECT')
 bpy.context.view_layer.objects.active = arm
 bpy.ops.object.mode_set(mode='EDIT')
 for bone in list(arm.data.edit_bones):
-    if bone.name.split('_')[-1] in ('Thigh', 'Calf', 'Foot', 'ToeBase') or bone.name in ('head_end', 'headfront'):
+    if bone.name.split('_')[-1] in ('Thigh', 'Calf', 'Foot', 'ToeBase') or bone.name in ('head_end', 'headfront', 'eye_L', 'eye_R'):
         arm.data.edit_bones.remove(bone)
+
+# Fingers. Meshy's auto-rig stops at the wrist, and on this mesh the four fingers are one connected piece, so they
+# curl together on two joints; the thumb is its own piece and gets one joint.
+KNUCKLE, MIDDLE, THUMB_ROOT = .098, .148, .078           # metres along the hand bone
+ARM_SCALE = arm.matrix_world.to_scale()[0]
+for side in 'LR':
+    hand = arm.data.edit_bones[side + '_Hand']
+    along, origin = hand.y_axis.copy(), hand.head.copy()
+    thumb_side = hand.x_axis * (1 if side == 'L' else -1)
+    for name, start, end, parent, offset in ((side + '_Fingers', KNUCKLE, MIDDLE, hand, 0),
+                                             (side + '_Fingers2', MIDDLE, .195, None, 0),
+                                             (side + '_Thumb', THUMB_ROOT, .13, hand, .05)):
+        bone = arm.data.edit_bones.new(name)
+        bone.head = origin + (along * start + thumb_side * offset * (.8 if offset else 0)) / ARM_SCALE
+        bone.tail = origin + (along * end + thumb_side * offset * 1.25) / ARM_SCALE
+        bone.roll = hand.roll
+        bone.parent = parent or arm.data.edit_bones[side + '_Fingers']
 bpy.ops.object.mode_set(mode='OBJECT')
+
+
+def ramp(x, lo, hi):
+    t = max(0, min(1, (x - lo) / (hi - lo)))
+    return t * t * (3 - 2 * t)
+
+
+for side in 'LR':
+    hand_group = body.vertex_groups[side + '_Hand']
+    groups = {n: body.vertex_groups.new(name=side + n) for n in ('_Fingers', '_Fingers2', '_Thumb')}
+    to_hand = (arm.matrix_world @ arm.data.bones[side + '_Hand'].matrix_local).inverted()
+    for v in body.data.vertices:
+        held = next((g.weight for g in v.groups if g.group == hand_group.index), 0)
+        if held < .02:
+            continue
+        at = (to_hand @ (world @ v.co)) * ARM_SCALE
+        across = at.x * (1 if side == 'L' else -1)
+        thumb = ramp(across, .030, .042) * (1 - ramp(at.y, .136, .142))       # the thumb leaves the palm sideways
+        first = ramp(at.y, KNUCKLE - .012, KNUCKLE + .012) * (1 - thumb)
+        second = ramp(at.y, MIDDLE - .010, MIDDLE + .010) * (1 - thumb)
+        thumb *= ramp(at.y, THUMB_ROOT - .012, THUMB_ROOT + .010)
+        for name, weight in (('_Fingers', first - second), ('_Fingers2', second), ('_Thumb', thumb)):
+            if weight > .001:
+                groups[name].add([v.index], held * weight, 'REPLACE')
+        hand_group.add([v.index], held * (1 - first) * (1 - thumb), 'REPLACE')
 
 # One raised eyebrow is most of Cue's wit; the face rig only has the symmetric shape.
 keys = body.data.shape_keys.key_blocks
@@ -93,6 +135,26 @@ for block in keys[1:]:
         if abs(at.x) < .115 and at.y < -.07 and d.co != b.co:
             t = max(0, min(1, max((1.375 - at.z) / .010, (at.z - 1.436) / .008)))
             d.co = b.co + (d.co - b.co) * t * t * (3 - 2 * t)
+
+# Gaze. The eyes are painted on the lenses, so looking around slides the iris texture a few millimetres inside the
+# white of the eye; the white's outline stays where it is.
+EYES = {1: Vector((.038, 0, 1.406)), -1: Vector((-.040, 0, 1.404))}       # iris centres, from anchors.json
+to_local = world.inverted()
+for name, way in (('look_left', (1, 0)), ('look_right', (-1, 0)), ('look_up', (0, 1)), ('look_down', (0, -1))):
+    block = body.shape_key_add(name=name, from_mix=False)
+    for b, d in zip(basis.data, block.data):
+        at = world @ b.co
+        if at.y > -.11 or abs(at.z - 1.405) > .03:
+            continue
+        centre = EYES[1 if at.x > 0 else -1]
+        dx, dz = at.x - centre.x, at.z - centre.z
+        r = sqrt(dx * dx + dz * dz)
+        edge = r / sqrt((dx / .020) ** 2 + (dz / .0135) ** 2) if r > 1e-6 else .0135   # where the white ends, this way
+        hold = 1 - ramp(r, .0085, max(.0095, edge))
+        d.co = to_local @ (at + Vector((way[0] * .0034, 0, way[1] * .0026)) * hold)
+
+# Sliding the glasses down the nose was tried the same way (mask the frame by its dark texture, tip it about the
+# ears) and dropped: frame, lens and painted eye share one surface and one texture, so the eyes warp with the frame.
 
 # The eyelid shells slide over the lenses. Lay them just in front of the lens surface so the frame, which stands
 # proud of it, stays in front of them.
@@ -148,6 +210,7 @@ def front(z, half=.05):
 
 
 CHEST_FRONT = front(1.05)
+BELLY, STERNUM = front(.955, .07), front(1.04, .07)
 CHIN = Vector((0, front(1.275, .02), 1.275))
 MOUTH = Vector((0, front(1.322, .02), 1.322))
 print('CUE_MEASURE chest', round(CHEST_FRONT, 3), 'chin', CHIN[:], 'mouth', MOUTH[:],
@@ -254,16 +317,16 @@ def hands(mode, s, u):
     if mode in ('speak', 'invite', 'focus'):
         lift = (beat(u, .30, .14) + .6 * beat(u, .70, .12)) if mode == 'speak' else beat(u, .46, .26)
         if mode == 'focus':
-            return c(s * .37, -.46, .59 + .04 * s), (-s * .40, -.46, .63), (0, -1, .1), 'chest'
+            return c(s * .40, -.50 - .06 * s, .59 + .05 * s), (-s * .40, -.46, .63), (0, -1, .1), 'chest'
         lead = lift * (1 if s == 1 else .24)
         return (c(s * (.51 + .14 * lead), -.44 - .18 * lead, .59 + .39 * lead),
                 (s * .28, -.60, .55 + .23 * lead), (.12 * s, -.85 + .54 * lead, .40 + .43 * lead), 'chest')
     if mode in ('offer', 'attend', 'pinpoint'):
-        rest, rest_fingers = c(s * .53, -.42, .54), Vector((-s * .25, -.52, .65))
+        rest, rest_fingers = c(s * .56, -.54, .56), Vector((-s * .25, -.52, .65))
         if mode == 'pinpoint':
             amount = beat(u, .50, .34)
             tap = beat(u, .40, .07) + .68 * beat(u, .61, .07)
-            target = c(.40, -.66, 1.08 - .13 * tap) if s == 1 else c(-.33, -.54, .75)
+            target = c(.42, -.68, 1.29 - .08 * tap) if s == 1 else c(-.36, -.58, .69)
             fingers = (-.62, -.45, -.64) if s == 1 else (.84, -.36, .16)
             normal = (-.3, .2, -.93) if s == 1 else (0, -.16, 1)
         elif mode == 'attend':
@@ -271,10 +334,10 @@ def hands(mode, s, u):
             if s == -1:      # raise a hand beside the ear
                 return (rest.lerp(Vector((-.195, -.10, 1.235)), amount), rest_fingers.lerp(Vector((.08, -.05, .99)), amount),
                         (.45, -.9, 0), 'chest')
-            target, fingers, normal = c(.39, -.46, .58), (-.40, -.40, .62), (.65, -.62, 0)
+            target, fingers, normal = c(.42, -.58, .58), (-.40, -.40, .62), (.65, -.62, 0)
         else:
             amount = beat(u, .48, .31)
-            target = c(.62, -.68, .99) if s == 1 else c(-.46, -.41, .55)
+            target = c(.64, -.70, .99) if s == 1 else c(-.50, -.54, .56)
             fingers = (.76, -.59, .30) if s == 1 else (.40, -.40, .65)
             normal = (.10, -.45, .89) if s == 1 else (-.65, -.65, 0)
         return rest.lerp(target, amount), rest_fingers.lerp(Vector(fingers), amount), normal, 'chest'
@@ -292,16 +355,24 @@ def hands(mode, s, u):
             target, fingers, palm = c(-.38, -.45, .57), (.54, -.2, -.68), (.65, -.70, 0)
         direction = Vector((s * .2, -.55, .72)).lerp(Vector(fingers), amount)
         return start.lerp(target, amount), direction, palm, 'chest'
+    # Resting poses stack the hands: her right hand lies on her front and her left hand lies over it, a hand's
+    # thickness further out. check_contacts.py measures the gaps.
     if mode == 'listen':     # hands resting together at the belt
-        return (Vector((s * .045, CHEST_FRONT - .012 - .014 * s, .955 + .012 * s)), (-s * .62, -.12, -.77), (0, 1, .1), 'chest')
+        if s == -1:
+            return Vector((-.062, BELLY - .024, .975)), (.30, -.05, -.95), (0, 1, .1), 'chest'
+        return Vector((.066, BELLY - .086, .962)), (-.72, -.06, -.69), (0, 1, .1), 'chest'
     if mode == 'fold':       # forearms crossed, each hand resting on the other arm
-        return (Vector((s * .012, CHEST_FRONT - .05 - .022 * s, 1.03 + .024 * s)), (-s, .28, .12), (0, 1, 0), 'chest')
+        if s == -1:
+            return Vector((-.060, STERNUM - .038, 1.020)), (.50, -.08, .86), (0, 1, 0), 'chest'
+        return Vector((.045, STERNUM - .096, 1.060)), (-1, -.02, .12), (0, 1, 0), 'chest'
     if mode == 'consider':   # a finger at the chin, the clipboard held to the chest
         if s == 1:
             return CHIN + Vector((.075, -.05, -.115)), (-.45, -.12, .88), (.75, .65, 0), 'chest'
         return BOARD + Vector((-.065, -.03, -.085)), (.80, -.1, .58), (.2, .95, .2), 'chest'
     if mode == 'lean':
-        return (Vector((s * .05, CHEST_FRONT - .03 - .016 * s, .975 + .016 * s)), (-s * .7, -.1, -.7), (0, 1, .1), 'chest')
+        if s == -1:
+            return Vector((-.066, BELLY - .046, .995)), (.32, -.05, -.94), (0, 1, .1), 'chest'
+        return Vector((.070, BELLY - .094, .982)), (-.74, -.06, -.67), (0, 1, .1), 'chest'
     if mode == 'explain':
         lift = beat(u, .24 if s == -1 else .58, .18)
         return (c(s * (.54 + .14 * lift), -.51 - .12 * lift, .73 + .20 * lift),
@@ -311,9 +382,44 @@ def hands(mode, s, u):
         amount = min(1, u / .12) * min(1, (1 - u) / .2)
         amount = amount * amount * (3 - 2 * amount)
         rest = c(s * .53, -.42, .54)
-        target = Vector((s * (.028 + .045 * gap), CHEST_FRONT - .135, 1.125 - .012 * s))
+        target = Vector((s * (.067 + .045 * gap), CHEST_FRONT - .135, 1.125 - .012 * s))
         return rest.lerp(target, amount), Vector((-s * .25, -.52, .65)).lerp(Vector((-s * .12, -.45, .88)), amount), (-s, 0, .1), 'chest'
     raise ValueError(mode)
+
+
+def finger_curl(mode, s, u):
+    """Curl of the knuckles, the middle joints and the thumb, in degrees. 0 is the flat hand Meshy modelled."""
+    lead = s == 1
+    relaxed = (24, 22, 12)
+    if mode in ('listen', 'lean', 'fold'):                    # the hand underneath stays flat on her front
+        return (26, 22, 12) if lead else (10, 8, 6)
+    if mode == 'focus':
+        return (28, 24, 14)
+    if mode in ('speak', 'explain', 'invite', 'offer'):       # the hand opens on each beat and relaxes after it
+        if mode == 'speak':
+            beat_ = beat(u, .30, .14) + .6 * beat(u, .70, .12)
+        elif mode == 'explain':
+            beat_ = beat(u, .24 if s == -1 else .58, .18)
+        else:
+            beat_ = beat(u, .47, .28)
+        beat_ = min(1, beat_) * (1 if lead or mode == 'explain' else .4)
+        return tuple(a + (b - a) * beat_ for a, b in zip(relaxed, (5, 4, 2)))
+    if mode == 'pinpoint':
+        return (10, 8, 18) if lead else (6, 5, 4)
+    if mode == 'consider':                                   # loose fist under the chin; the other hand grips the board
+        amount = beat(u, .5, .36)
+        target = (58, 62, 26) if lead else (30, 26, 6)
+        return tuple(a + (b - a) * amount for a, b in zip(relaxed, target))
+    if mode == 'yawn':
+        return (12, 10, 6) if lead else relaxed
+    if mode == 'attend':
+        return (28, 20, 8) if not lead else relaxed
+    if mode == 'stretch':
+        amount = beat(u, .5, .26)
+        return tuple(a * (1 - amount) for a in relaxed)
+    if mode == 'applaud':
+        return (5, 4, 6)
+    return relaxed
 
 
 LAST = {}
@@ -358,6 +464,15 @@ def pose_frame(mode, u, frame, count):
     clap = min(1, u / .12) * min(1, (1 - u) / .2) if mode == 'applaud' else 0
     nod = (13 * beat(u, .18, .052) - 3 * beat(u, .26, .045) + 7 * beat(u, .33, .052) + 10 * beat(u, .80, .065)) if focusing else 0
     nod += 6 * clap * (.5 - .5 * cos(2 * pi * 2 * u))
+    # Small reactions while she listens: one 'mm-hm' nod, and a tilt of the head when something catches her interest.
+    if mode in ('listen', 'lean'):
+        nod += 5 * beat(u, .30, .035) - 1.5 * beat(u, .36, .03) + 3 * beat(u, .41, .035)
+    if mode == 'attend':
+        nod += 4 * beat(u, .78, .05)
+    if talking:
+        nod += 3.5 * beat(u, .30, .05) + 2.5 * beat(u, .70, .05)        # the head lands on the stressed words
+    tilt = (5 * beat(u, .72, .09) if mode == 'listen' else 6 * beat(u, .55, .2) if mode == 'fold'
+            else -5 * beat(u, .5, .25) if mode == 'offer' else 0)
     attention = (.45 + .55 * beat(u, .63, .21)) if focusing else 0
     ponder = beat(u, .5, .33) if thinking else 0
 
@@ -368,6 +483,7 @@ def pose_frame(mode, u, frame, count):
                  + (-5 + 7 * beat(u, .36, .08) if leaning else 0) + 7 * ponder,      # chin down: she looks over her glasses
                  1 + 1.2 * accent + 3 * attention + (2 if folded else 0) + (3 * shift if thinking else 0) - 12 * ear + 5 * ponder,
                  2 + 1.2 * sin(angle) - 3 * attention + (7 * shift if thinking else 0)))
+    head = turn((0, tilt, 0)) @ head
     deltas = {'Spine01': chest, 'Spine02': chest, 'Spine03': chest, 'NeckTwist01': head, 'Head': head}
     share = {'Spine01': 1 / 3, 'Spine02': 1 / 3, 'Spine03': 1 / 3, 'NeckTwist01': .35, 'Head': .65}
 
@@ -426,6 +542,13 @@ def pose_frame(mode, u, frame, count):
             key_rotation(hand, q.to_matrix(), frame)
         elif name.endswith(('_Forearm', '_Hand')):
             continue
+        elif name.endswith(('_Fingers', '_Fingers2', '_Thumb')):
+            s = 1 if name[0] == 'L' else -1
+            first, second, thumb = finger_curl(mode, s, u)
+            angle_ = thumb if name.endswith('_Thumb') else second if name.endswith('2') else first
+            q = Quaternion((1, 0, 0), -radians(angle_)).to_matrix()
+            rot[name] = base @ q
+            key_rotation(name, q, frame)
 
     # Face. A relaxed, slightly amused resting face; one eyebrow goes up when she is curious.
     smile = .10 + .30 * accent + .16 * attention + .12 * beat(u, .67, .17) + .25 * offer
@@ -444,11 +567,29 @@ def pose_frame(mode, u, frame, count):
     shape('brow_up_L', .12 + .75 * ponder + .5 * ear + .35 * beat(u, .5, .2) * (mode in ('listen', 'lean', 'fold'))
           + .4 * attention, frame)
     shape('squint', .25 * attention + .3 * leaning + .5 * clap, frame)
-    blink_at = .78 if talking else .57
-    blink = beat(u, blink_at, .018 if u < blink_at else .033)
-    if mode in ('focus', 'fold', 'explain', 'lean', 'stretch'):      # long ranges need a second blink
-        blink = max(blink, beat(u, .19, .014 if u < .19 else .026))
-    closed = max(blink, .92 * yawn, .30 * stretch, .55 * clap * beat(u, .45, .2))
+    # Gaze: on the student by default. She glances at her notes while talking, up and aside while thinking, and
+    # across the room while waiting. +x is her left, the viewer's right.
+    aside = up = 0
+    if talking:
+        aside, up = -.55 * beat(u, .50, .035), -.6 * beat(u, .50, .035)
+    elif thinking:
+        aside, up = .7 * ponder, .9 * ponder
+    elif mode == 'listen':
+        aside = -.6 * beat(u, .72, .06)
+    elif mode == 'fold':
+        aside = .7 * beat(u, .30, .08) - .7 * beat(u, .62, .08)
+    elif mode == 'attend':
+        aside = -.7 * ear
+    elif mode == 'stretch':
+        up = .6 * stretch
+    elif mode == 'invite' or mode == 'offer':
+        up = -.35 * beat(u, .2, .08)
+    shape('look_left', aside, frame)
+    shape('look_right', -aside, frame)
+    shape('look_up', up, frame)
+    shape('look_down', -up, frame)
+    # Ordinary blinks are not baked in: cueStage.ts blinks at random intervals. Only the long closures are keyed.
+    closed = max(.92 * yawn, .30 * stretch, .55 * clap * beat(u, .45, .2))
     for s in 'LR':
         shape('blink_' + s, closed, frame)
 

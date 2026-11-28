@@ -6,6 +6,8 @@
 // transcript and answers the speech-to-text and scoring calls, so the app's own audio, turn-taking and avatar code run
 // end to end without a paid session.
 // Set CUE_REAL_LIVE=1 to talk to the real Live API instead.
+// CUE_MUTE=1 mutes the browser's audio output, CUE_SOFTWARE=1 renders without a GPU (SwiftShader), and CUE_VIDEO=dir
+// records the desktop run. Every run prints how many frames the stage drew in five seconds.
 import { chromium } from '@playwright/test';
 import fs from 'node:fs';
 
@@ -20,6 +22,8 @@ const course = {
 };
 const args = ['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream', '--enable-unsafe-swiftshader'];
 if (process.env.CUE_FAKE_MIC) args.push(`--use-file-for-fake-audio-capture=${process.env.CUE_FAKE_MIC}`);
+if (process.env.CUE_MUTE) args.push('--mute-audio');
+if (process.env.CUE_SOFTWARE) args.push('--use-gl=angle', '--use-angle=swiftshader');
 const browser = await chromium.launch({ args });
 const LINES = ['Welcome. Let us begin. In your own words, what is photosynthesis, and where in the plant cell does it take place?',
     'Thank you. One follow up. Why does the rate of photosynthesis change with light intensity?',
@@ -69,9 +73,14 @@ const errors = [];
 let failed = false;
 
 async function join(viewport, name) {
-    const context = await browser.newContext({ viewport, permissions: ['microphone'] });
+    const video = process.env.CUE_VIDEO && name === 'desktop-1366' ? { recordVideo: { dir: process.env.CUE_VIDEO, size: viewport } } : {};
+    const context = await browser.newContext({ viewport, permissions: ['microphone'], ...video });
     if (live && !process.env.CUE_REAL_LIVE) await standInLive(context);
     await context.addInitScript(c => {
+        // Count stage frames: three clears the canvas once for every frame it draws.
+        window.cueFrames = 0;
+        const clear = WebGL2RenderingContext.prototype.clear;
+        WebGL2RenderingContext.prototype.clear = function (...mask) { window.cueFrames++; return clear.apply(this, mask); };
         localStorage.setItem('speakwise_courses', JSON.stringify([c]));
         localStorage.setItem('speakwise_user', JSON.stringify({ id: 'local', email: 'student@example.edu', displayName: 'Test Student', role: 'student' }));
     }, course);
@@ -85,6 +94,13 @@ async function join(viewport, name) {
     const stage = page.locator('.cue-stage');
     await stage.waitFor({ timeout: 15000 });
     await page.waitForFunction(() => document.querySelector('.cue-stage canvas')?.style.opacity === '1', null, { timeout: 20000 });
+    if (video.recordVideo) {
+        // Pin a large stage to the corner of the page so the recording can be cropped to it. Recording only.
+        await page.addStyleTag({ content: `
+            * { backdrop-filter: none !important; transform: none !important; animation: none !important; filter: none !important; }
+            .cue-stage { position: fixed !important; left: 0; top: 0; width: 640px !important; height: 480px !important;
+                         margin: 0 !important; border-radius: 0 !important; z-index: 99999; pointer-events: none; }` });
+    }
     return { page, stage, context };
 }
 
@@ -96,11 +112,15 @@ for (const [name, viewport] of [['desktop-1366', { width: 1366, height: 768 }], 
         await page.screenshot({ path: `${out}/${name}.png` });
         await stage.screenshot({ path: `${out}/${name}-stage.png` });
         const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
-        console.log(`${name}: Cue rendered, horizontal overflow ${overflow}px`);
+        const before = await page.evaluate(() => window.cueFrames);
+        await page.waitForTimeout(5000);
+        const fps = (await page.evaluate(() => window.cueFrames) - before) / 5;
+        const box = await stage.boundingBox();
+        console.log(`${name}: Cue rendered, horizontal overflow ${overflow}px, ${fps.toFixed(1)} frames/s (cap 30), stage ${Math.round(box.x)},${Math.round(box.y)} ${Math.round(box.width)}x${Math.round(box.height)}`);
         if (overflow > 0) failed = true;
         if (live && name === 'desktop-1366') {
             const says = text => page.waitForFunction(t => document.body.innerText.includes(t), text, { timeout: 90000 }).then(() => true, () => false);
-            const shots = async (tag, count, gap) => { for (let i = 0; i < count; i++) { await page.waitForTimeout(gap); await stage.screenshot({ path: `${out}/live-${tag}-${i}.png`, timeout: 3000 }).catch(() => {}); } };
+            const shots = async (tag, count, gap) => { for (let i = 0; i < count; i++) { await page.waitForTimeout(gap); if (!process.env.CUE_VIDEO) await stage.screenshot({ path: `${out}/live-${tag}-${i}.png`, timeout: 3000 }).catch(() => {}); } };
             await page.getByRole('button', { name: /Start Interview Session/i }).click();
             const steps = [];
             for (const round of [1, 2]) {
